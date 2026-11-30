@@ -29,10 +29,7 @@ const db = mysql.createPool({
     connectionLimit: 10,
     queueLimit: 0,
      connectTimeout: 10000,
-    ssl: {
-        rejectUnauthorized: false,
-        ca: process.env.DB_SSL_CA
-    }
+    ssl: sslCa ? { rejectUnauthorized: false, ca: sslCa } : { rejectUnauthorized: false }
 });
 
 const normalize = (value) => String(value || '')
