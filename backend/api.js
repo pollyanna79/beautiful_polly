@@ -19,18 +19,16 @@ const sslCa = process.env.DB_SSL_CA
     ? process.env.DB_SSL_CA.replace(/\\n/g, '\n')
     : undefined;
 
-const db = mysql.createPool({
-    host: process.env.DB_HOST,
-    user: process.env.DB_USER,
-    password: process.env.DB_PASS,
-    database: process.env.DB_NAME_MYDB,
-    port: Number(process.env.DB_PORT) || 3306,
-    waitForConnections: true,
-    connectionLimit: 10,
-    queueLimit: 0,
-     connectTimeout: 10000,
-    ssl: sslCa ? { rejectUnauthorized: false, ca: sslCa } : { rejectUnauthorized: false }
-});
+const db = process.env.DATABASE_URL
+  ? mysql.createPool(process.env.DATABASE_URL)
+  : mysql.createPool({
+      host: process.env.DB_HOST,
+      user: process.env.DB_USER,
+      password: process.env.DB_PASS,
+      database: process.env.DB_NAME_MYDB,
+      port: Number(process.env.DB_PORT) || 3306,
+      ssl: { rejectUnauthorized: false }
+    });
 
 const normalize = (value) => String(value || '')
     .normalize('NFD')
