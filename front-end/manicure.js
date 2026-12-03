@@ -277,5 +277,5 @@ async function carregarCatalogoDeServicos(enderecoBaseApi, situacaoApi) {
         }
     }
 }
-
+//
 document.addEventListener('DOMContentLoaded', inicializarPagina);
