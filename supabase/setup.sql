@@ -1,7 +1,7 @@
 -- Antes de executar: adicione o schema mydb em Supabase > Project Settings > API > Exposed schemas.
 -- Execute este script no SQL Editor do Supabase para habilitar o agendamento transacional.
 
-GRANT USAGE ON SCHEMA mydb TO anon;
+GRANT USAGE ON SCHEMA mydb TO anon, authenticated;
 
 CREATE OR REPLACE FUNCTION mydb.criar_agendamento(
     p_cliente_nome text,
@@ -22,7 +22,13 @@ AS $$
 DECLARE
     v_duracao interval;
     v_id_cliente integer;
+    v_hora_abertura integer;
+    v_hora_fechamento integer;
 BEGIN
+    IF p_data_agenda IS NULL THEN
+        RAISE EXCEPTION 'Data e horário são obrigatórios' USING ERRCODE = '22023';
+    END IF;
+
     PERFORM pg_advisory_xact_lock(p_id_servico);
 
     SELECT duracao_estimada::text::interval
@@ -32,6 +38,25 @@ BEGIN
 
     IF NOT FOUND OR v_duracao IS NULL THEN
         RAISE EXCEPTION 'Serviço não encontrado' USING ERRCODE = 'P0002';
+    END IF;
+
+    IF EXTRACT(DOW FROM p_data_agenda) IN (0, 6) THEN
+        v_hora_abertura := 10;
+        v_hora_fechamento := 15;
+    ELSE
+        v_hora_abertura := 9;
+        v_hora_fechamento := 18;
+    END IF;
+
+    IF EXTRACT(ISODOW FROM p_data_agenda) = 1
+        OR EXTRACT(MINUTE FROM p_data_agenda) <> 0
+        OR EXTRACT(SECOND FROM p_data_agenda) <> 0
+        OR EXTRACT(HOUR FROM p_data_agenda) = 13
+        OR EXTRACT(HOUR FROM p_data_agenda) < v_hora_abertura
+        OR p_data_agenda + v_duracao >
+            date_trunc('day', p_data_agenda) + make_interval(hours => v_hora_fechamento)
+    THEN
+        RAISE EXCEPTION 'Horário fora da disponibilidade do salão' USING ERRCODE = '22023';
     END IF;
 
     IF EXISTS (
@@ -59,6 +84,12 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION mydb.criar_agendamento(
+    text, text, text, text, text, text, text, integer, timestamp without time zone
+) FROM PUBLIC;
+
 GRANT EXECUTE ON FUNCTION mydb.criar_agendamento(
     text, text, text, text, text, text, text, integer, timestamp without time zone
-) TO anon;
+) TO anon, authenticated;
+
+NOTIFY pgrst, 'reload schema';

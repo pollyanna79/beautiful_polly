@@ -351,10 +351,17 @@ async function registrarClienteEAgendamento(requisicao, resposta) {
             });
         }
 
+        if (erro.code === '22023') {
+            return resposta.status(400).json({
+                status: 'erro',
+                erro: 'Este horário está fora da disponibilidade do salão. Escolha um horário válido.'
+            });
+        }
+
         if (erro.code === 'PGRST202') {
             return resposta.status(503).json({
                 status: 'erro',
-                erro: 'A função de agendamento não foi encontrada no Supabase. Execute supabase/setup.sql no SQL Editor.'
+                erro: 'A função de agendamento não foi encontrada. Execute supabase/setup.sql e confirme que o schema mydb está em Exposed schemas nas configurações da API do Supabase.'
             });
         }
 
