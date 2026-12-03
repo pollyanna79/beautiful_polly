@@ -1,34 +1,58 @@
 const express = require('express');
-const mysql = require('mysql2');
 const cors = require('cors');
 const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
 
 const app = express();
 const api = express.Router();
+const schema = 'mydb';
+const urlSupabase = String(process.env.URL_SUPABASE || '')
+    .replace(/\/+$/, '')
+    .replace(/\/rest\/v1$/i, '');
+const chavePublicaSupabase = process.env.CHAVE_PUBLICA_SUPABASE;
+const chavePublicaNova = String(chavePublicaSupabase || '').startsWith('sb_publishable_');
+
 app.use(cors());
 app.use(express.json());
 
-const requiredDatabaseVariables = ['DB_HOST', 'DB_USER', 'DB_PASS', 'DB_NAME_MYDB'];
-const missingDatabaseVariables = requiredDatabaseVariables.filter((name) => !process.env[name]);
-if (missingDatabaseVariables.length) {
-    throw new Error(`Configure as variáveis do banco: ${missingDatabaseVariables.join(', ')}.`);
+class SupabaseError extends Error {
+    constructor(code, message) {
+        super(message);
+        this.code = code;
+    }
 }
 
-const sslCa = process.env.DB_SSL_CA
-    ? process.env.DB_SSL_CA.replace(/\\n/g, '\n')
-    : undefined;
+async function supabaseRequest(resource, options = {}) {
+    const method = options.method || 'GET';
+    const headers = {
+        apikey: chavePublicaSupabase,
+        'Accept-Profile': schema
+    };
+    if (!chavePublicaNova) headers.Authorization = `Bearer ${chavePublicaSupabase}`;
+    if (method !== 'GET') headers['Content-Profile'] = schema;
+    if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
-const db = process.env.DATABASE_URL
-  ? mysql.createPool(process.env.DATABASE_URL)
-  : mysql.createPool({
-      host: process.env.DB_HOST,
-      user: process.env.DB_USER,
-      password: process.env.DB_PASS,
-      database: process.env.DB_NAME_MYDB,
-      port: Number(process.env.DB_PORT) || 3306,
-      ssl: { rejectUnauthorized: false }
+    const response = await fetch(`${urlSupabase}/rest/v1/${resource}`, {
+        method,
+        headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body)
     });
+    const responseText = await response.text();
+    let result;
+    try {
+        result = responseText ? JSON.parse(responseText) : null;
+    } catch {
+        result = responseText;
+    }
+
+    if (!response.ok) {
+        throw new SupabaseError(
+            result && result.code,
+            result && result.message ? result.message : 'A Data API do Supabase retornou um erro.'
+        );
+    }
+    return result;
+}
 
 const normalize = (value) => String(value || '')
     .normalize('NFD')
@@ -44,39 +68,37 @@ const allowedCities = new Map([
     ['ribeirao pires', 'Ribeirão Pires'],
     ['capuava', 'Capuava']
 ]);
-// Responde com erro claro (em vez de derrubar a função) quando faltam variáveis de ambiente.
+
 api.use((req, res, next) => {
-    if (db) return next();
+    if (urlSupabase && chavePublicaSupabase) return next();
     res.status(503).json({
-        erro: `Variáveis de ambiente ausentes: ${missingDatabaseVariables.join(', ')}.`
+        erro: 'Configure URL_SUPABASE e CHAVE_PUBLICA_SUPABASE no ambiente da API.'
     });
 });
-api.get('/health', (req, res) => {
-    db.query('SELECT 1 AS ok, DATABASE() AS banco', (error, rows) => {
-        if (error) {
-            console.error('Falha no teste de conexão com o banco:', error);
-            return res.status(500).json({ ok: false, codigo: error.code, erro: error.message });
-        }
-        res.json({ ok: true, banco: rows[0].banco });
-    });
-});
-api.get('/servicos', (req, res) => {
-    const sql = `
-        SELECT id_servico, nome_servico, preco, duracao_estimada, id_funcionario
-        FROM servicos
-        ORDER BY nome_servico
-    `;
 
-    db.query(sql, (error, services) => {
-        if (error) {
-            console.error('Erro ao carregar serviços do banco:', error);
-            return res.status(500).json({ erro: 'Não foi possível carregar o catálogo de serviços.' });
-        }
+api.get('/health', async (req, res) => {
+    try {
+        await supabaseRequest('servicos?select=id_servico&limit=1');
+        res.json({ ok: true, banco: schema, api: 'supabase' });
+    } catch (error) {
+        console.error('Falha no teste de conexão com o Supabase:', error);
+        res.status(500).json({ ok: false, erro: 'Não foi possível conectar à Data API do Supabase.' });
+    }
+});
+
+api.get('/servicos', async (req, res) => {
+    try {
+        const services = await supabaseRequest(
+            'servicos?select=id_servico,nome_servico,preco,duracao_estimada,id_funcionario&order=nome_servico.asc'
+        );
         res.json(services);
-    });
+    } catch (error) {
+        console.error('Erro ao carregar serviços do Supabase:', error);
+        res.status(500).json({ erro: 'Não foi possível carregar o catálogo de serviços.' });
+    }
 });
 
-api.get('/horarios', (req, res) => {
+api.get('/horarios', async (req, res) => {
     const serviceId = Number(req.query.id_servico);
     const date = String(req.query.data || '');
     const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
@@ -90,44 +112,66 @@ api.get('/horarios', (req, res) => {
         return res.status(400).json({ erro: 'Informe um serviço e uma data válidos.' });
     }
 
-    const sql = `
-        SELECT TIME_FORMAT(a.data_agenda, '%H:%i') AS hora,
-               TIME_TO_SEC(s.duracao_estimada) AS duracao_segundos
-        FROM agenda_cliente a
-        INNER JOIN servicos s ON s.id_servico = a.id_servico
-        WHERE a.id_servico = ? AND DATE(a.data_agenda) = ?
-        ORDER BY a.data_agenda
-    `;
-
-    db.query(sql, [serviceId, date], (error, reservations) => {
-        if (error) {
-            console.error('Erro ao consultar horários reservados:', error);
-            return res.status(500).json({ erro: 'Não foi possível consultar os horários disponíveis.' });
-        }
-        res.json(reservations);
+    const nextDate = new Date(`${date}T00:00:00Z`);
+    nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+    const filters = new URLSearchParams({
+        select: 'data_agenda,servicos!inner(duracao_estimada)',
+        id_servico: `eq.${serviceId}`,
+        and: `(data_agenda.gte.${date}T00:00:00,data_agenda.lt.${nextDate.toISOString().slice(0, 10)}T00:00:00)`
     });
+
+    try {
+        const reservations = await supabaseRequest(`agenda_cliente?${filters.toString()}`);
+        const result = reservations.map((reservation) => {
+            const time = /[T ](\d{2}:\d{2})/.exec(reservation.data_agenda);
+            const duration = reservation.servicos && reservation.servicos.duracao_estimada;
+            const [hours = 0, minutes = 0, seconds = 0] = String(duration || '').split(':').map(Number);
+            return {
+                hora: time ? time[1] : '',
+                duracao_segundos: hours * 3600 + minutes * 60 + seconds
+            };
+        });
+        res.json(result);
+    } catch (error) {
+        console.error('Erro ao consultar horários reservados:', error);
+        res.status(500).json({ erro: 'Não foi possível consultar os horários disponíveis.' });
+    }
 });
 
-api.get('/detalhe_agendamento', (req, res) => {
-    const searchTerm = String(req.query.busca || req.query.Nome || req.query.nome || req.query.email || req.query.Email || '').trim();
+function quotePostgrestValue(value) {
+    return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+api.get('/detalhe_agendamento', async (req, res) => {
+    const searchTerm = String(
+        req.query.busca || req.query.Nome || req.query.nome || req.query.email || req.query.Email || ''
+    ).trim();
     if (!searchTerm) return res.status(400).json({ erro: 'Informe o nome ou e-mail do cliente.' });
 
-    const sql = `
-        SELECT d.*
-        FROM mydb.detalhe_agendamento d
-        INNER JOIN mydb.tbl_clientes c ON c.idclientes = d.Cod
-        WHERE LOWER(d.Nome) LIKE LOWER(?) OR LOWER(c.email) = LOWER(?)
-    `;
-    db.query(sql, [`%${searchTerm}%`, searchTerm], (error, reservations) => {
-        if (error) {
-            console.error('Erro ao consultar reservas:', error);
-            return res.status(500).json({ erro: 'Não foi possível consultar as reservas.' });
-        }
-        res.json(reservations);
+    const clientFilters = new URLSearchParams({
+        select: 'idclientes',
+        or: `(cliente_nome.ilike.${quotePostgrestValue(`*${searchTerm}*`)},email.eq.${quotePostgrestValue(searchTerm)})`
     });
+
+    try {
+        const clients = await supabaseRequest(`tbl_clientes?${clientFilters.toString()}`);
+        if (!clients.length) return res.json([]);
+
+        const ids = clients.map((client) => client.idclientes).filter(Number.isSafeInteger);
+        if (!ids.length) return res.json([]);
+        const reservationFilters = new URLSearchParams({
+            select: '*',
+            Cod: `in.(${ids.join(',')})`
+        });
+        const reservations = await supabaseRequest(`detalhe_agendamento?${reservationFilters.toString()}`);
+        res.json(reservations);
+    } catch (error) {
+        console.error('Erro ao consultar reservas:', error);
+        res.status(500).json({ erro: 'Não foi possível consultar as reservas.' });
+    }
 });
 
-api.post('/tbl_clientes', (req, res) => {
+api.post('/tbl_clientes', async (req, res) => {
     const {
         cliente_nome,
         telefone,
@@ -157,109 +201,41 @@ api.post('/tbl_clientes', (req, res) => {
     }
 
     const normalizedDate = appointmentDate.length === 16 ? `${appointmentDate}:00` : appointmentDate;
-    db.getConnection((connectionError, connection) => {
-        if (connectionError) {
-            console.error('Erro ao obter conexão para agendamento:', connectionError);
-            return res.status(500).json({ status: 'erro', erro: 'Não foi possível iniciar o agendamento.' });
-        }
-
-        connection.beginTransaction((transactionError) => {
-            if (transactionError) {
-                connection.release();
-                console.error('Erro ao iniciar transação do agendamento:', transactionError);
-                return res.status(500).json({ status: 'erro', erro: 'Não foi possível iniciar o agendamento.' });
+    try {
+        const result = await supabaseRequest('rpc/criar_agendamento', {
+            method: 'POST',
+            body: {
+                p_cliente_nome: String(cliente_nome).trim(),
+                p_telefone: String(telefone).trim(),
+                p_email: String(email).trim(),
+                p_endereco: String(endereco).trim(),
+                p_cpf: String(cpf).trim(),
+                p_cidade: canonicalCity,
+                p_cep: String(cep).trim(),
+                p_id_servico: serviceId,
+                p_data_agenda: normalizedDate
             }
-
-            const rollback = (statusCode, message, error) => {
-                if (error) console.error(message, error);
-                connection.rollback(() => {
-                    connection.release();
-                    res.status(statusCode).json({ status: 'erro', erro: message });
-                });
-            };
-
-            connection.query(
-                'SELECT id_servico, TIME_TO_SEC(duracao_estimada) AS duracao_segundos FROM servicos WHERE id_servico = ? FOR UPDATE',
-                [serviceId],
-                (serviceError, services) => {
-                    if (serviceError) {
-                        return rollback(500, 'Não foi possível validar o serviço.', serviceError);
-                    }
-                    if (!services.length) {
-                        return rollback(400, 'O serviço selecionado não está disponível.');
-                    }
-
-                    const duration = Number(services[0].duracao_segundos);
-                    const overlapSql = `
-                        SELECT a.id_servico
-                        FROM agenda_cliente a
-                        INNER JOIN servicos s ON s.id_servico = a.id_servico
-                        WHERE a.id_servico = ?
-                          AND a.data_agenda < DATE_ADD(?, INTERVAL ? SECOND)
-                          AND DATE_ADD(a.data_agenda, INTERVAL TIME_TO_SEC(s.duracao_estimada) SECOND) > ?
-                        LIMIT 1
-                    `;
-                    connection.query(
-                        overlapSql,
-                        [serviceId, normalizedDate, duration, normalizedDate],
-                        (overlapError, overlaps) => {
-                            if (overlapError) {
-                                return rollback(500, 'Não foi possível verificar a disponibilidade do horário.', overlapError);
-                            }
-                            if (overlaps.length) {
-                                return rollback(409, 'Este horário acabou de ser reservado. Escolha outro horário.');
-                            }
-
-                            const clientSql = `
-                                INSERT INTO tbl_clientes (cliente_nome, telefone, email, endereco, cpf, cidade, cep)
-                                VALUES (?, ?, ?, ?, ?, ?, ?)
-                            `;
-                            const clientValues = [
-                                String(cliente_nome).trim(),
-                                String(telefone).trim(),
-                                String(email).trim(),
-                                String(endereco).trim(),
-                                String(cpf).trim(),
-                                canonicalCity,
-                                String(cep).trim()
-                            ];
-
-                            connection.query(clientSql, clientValues, (clientError, clientResult) => {
-                                if (clientError) {
-                                    return rollback(500, 'Erro ao cadastrar cliente no banco.', clientError);
-                                }
-
-                                const appointmentSql = `
-                                    INSERT INTO agenda_cliente (data_agenda, id_servico, id_cliente)
-                                    VALUES (?, ?, ?)
-                                `;
-                                connection.query(
-                                    appointmentSql,
-                                    [normalizedDate, serviceId, clientResult.insertId],
-                                    (appointmentError) => {
-                                        if (appointmentError) {
-                                            return rollback(500, 'Erro ao salvar a reserva na agenda.', appointmentError);
-                                        }
-
-                                        connection.commit((commitError) => {
-                                            if (commitError) {
-                                                return rollback(500, 'Erro ao concluir a reserva.', commitError);
-                                            }
-                                            connection.release();
-                                            res.status(201).json({
-                                                status: 'sucesso',
-                                                mensagem: 'Cliente cadastrado e horário agendado com sucesso!'
-                                            });
-                                        });
-                                    }
-                                );
-                            });
-                        }
-                    );
-                }
-            );
         });
-    });
+        res.status(201).json(result);
+    } catch (error) {
+        console.error('Erro ao criar agendamento no Supabase:', error);
+        if (error.code === '23P01') {
+            return res.status(409).json({
+                status: 'erro',
+                erro: 'Este horário acabou de ser reservado. Escolha outro horário.'
+            });
+        }
+        if (error.code === 'P0002') {
+            return res.status(400).json({ status: 'erro', erro: 'O serviço selecionado não está disponível.' });
+        }
+        if (error.code === 'PGRST202') {
+            return res.status(503).json({
+                status: 'erro',
+                erro: 'A função de agendamento não foi encontrada no Supabase. Execute supabase/setup.sql no SQL Editor.'
+            });
+        }
+        res.status(500).json({ status: 'erro', erro: 'Não foi possível concluir o agendamento.' });
+    }
 });
 
 app.use('/api', api);
@@ -267,9 +243,9 @@ app.use('/', api);
 
 const port = Number(process.env.PORT) || 3000;
 if (process.env.NODE_ENV !== 'production') {
-  app.listen(port, () => {
-    console.log(`Servidor rodando na porta ${port}`);
-  });
+    app.listen(port, () => {
+        console.log(`Servidor rodando na porta ${port}`);
+    });
 }
 
 module.exports = app;
