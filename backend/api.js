@@ -1,66 +1,133 @@
+// Importa o Express para criar o servidor e o roteador da API
 const express = require('express');
-const cors = require('cors');
-const path = require('path');
-require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
 
-const app = express();
-const api = express.Router();
-const schema = 'mydb';
-const urlSupabase = String(process.env.URL_SUPABASE || '')
+// Importa o CORS para permitir requisições vindas do front-end
+const cors = require('cors');
+
+// Importa o módulo path para resolver caminhos de arquivos com segurança
+const path = require('path');
+
+// Carrega variáveis do arquivo .env (tenta na raiz e na pasta atual)
+require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
+require('dotenv').config();
+
+// Cria a aplicação principal do Express e o roteador das rotas da API
+const aplicativo = express();
+const rotasApi = express.Router();
+
+// Schema PostgreSQL onde ficam as tabelas e views do projeto
+const esquemaBanco = process.env.ESQUEMA_BANCO || 'mydb';
+
+// Remove barras finais e "/rest/v1" duplicado da URL base do Supabase
+const urlBaseSupabase = String(process.env.URL_SUPABASE || '')
     .replace(/\/+$/, '')
     .replace(/\/rest\/v1$/i, '');
+
+// Chave pública (Publishable key) do Supabase configurada no ambiente
 const chavePublicaSupabase = process.env.CHAVE_PUBLICA_SUPABASE;
-const chavePublicaNova = String(chavePublicaSupabase || '').startsWith('sb_publishable_');
 
-app.use(cors());
-app.use(express.json());
+// Habilita CORS e leitura automática de JSON no corpo das requisições
+aplicativo.use(cors());
+aplicativo.use(express.json());
 
-class SupabaseError extends Error {
-    constructor(code, message) {
-        super(message);
-        this.code = code;
+/**
+ * Erro customizado para representar falhas retornadas pela Data API do Supabase.
+ */
+class ErroSupabase extends Error {
+    constructor(codigo, mensagem) {
+        super(mensagem);
+        this.name = 'ErroSupabase';
+        this.code = codigo;
     }
 }
 
-async function supabaseRequest(resource, options = {}) {
-    const method = options.method || 'GET';
-    const headers = {
+/**
+ * Monta os cabeçalhos HTTP necessários para acessar tabelas, views ou funções RPC no Supabase.
+ * @param {string} metodoHttp - Método HTTP (GET, POST, etc.)
+ * @param {boolean} temCorpo - Indica se a requisição envia corpo JSON
+ * @returns {Object} Cabeçalhos HTTP configurados
+ */
+function montarCabecalhosSupabase(metodoHttp, temCorpo) {
+    const cabecalhos = {
         apikey: chavePublicaSupabase,
-        'Accept-Profile': schema
+        Authorization: `Bearer ${chavePublicaSupabase}`,
+        'Accept-Profile': esquemaBanco
     };
-    if (!chavePublicaNova) headers.Authorization = `Bearer ${chavePublicaSupabase}`;
-    if (method !== 'GET') headers['Content-Profile'] = schema;
-    if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
-    const response = await fetch(`${urlSupabase}/rest/v1/${resource}`, {
-        method,
-        headers,
-        body: options.body === undefined ? undefined : JSON.stringify(options.body)
-    });
-    const responseText = await response.text();
-    let result;
-    try {
-        result = responseText ? JSON.parse(responseText) : null;
-    } catch {
-        result = responseText;
+    // Define o schema de escrita quando o método altera ou insere dados
+    if (metodoHttp !== 'GET') {
+        cabecalhos['Content-Profile'] = esquemaBanco;
     }
 
-    if (!response.ok) {
-        throw new SupabaseError(
-            result && result.code,
-            result && result.message ? result.message : 'A Data API do Supabase retornou um erro.'
+    // Define o tipo de conteúdo JSON quando há payload
+    if (temCorpo) {
+        cabecalhos['Content-Type'] = 'application/json';
+    }
+
+    return cabecalhos;
+}
+
+/**
+ * Envia uma requisição para o endpoint REST (/rest/v1) do Supabase e trata a resposta.
+ * @param {string} recurso - Caminho do recurso (ex.: "servicos?select=*" ou "rpc/criar_agendamento")
+ * @param {Object} opcoes - Opções de requisição (method e body)
+ * @returns {Promise<any>} Dados decodificados da resposta do Supabase
+ */
+async function requisitarSupabase(recurso, opcoes = {}) {
+    const metodoHttp = opcoes.method || 'GET';
+    const temCorpo = opcoes.body !== undefined;
+    const recursoLimpo = String(recurso).replace(/^\/+/, '');
+    const cabecalhos = montarCabecalhosSupabase(metodoHttp, temCorpo);
+
+    const resposta = await fetch(`${urlBaseSupabase}/rest/v1/${recursoLimpo}`, {
+        method: metodoHttp,
+        headers: cabecalhos,
+        body: temCorpo ? JSON.stringify(opcoes.body) : undefined
+    });
+
+    const textoResposta = await resposta.text();
+    let dados;
+
+    try {
+        dados = textoResposta ? JSON.parse(textoResposta) : null;
+    } catch {
+        dados = textoResposta;
+    }
+
+    if (!resposta.ok) {
+        throw new ErroSupabase(
+            dados && dados.code,
+            dados && dados.message ? dados.message : 'A Data API do Supabase retornou um erro.'
         );
     }
-    return result;
+
+    return dados;
 }
 
-const normalize = (value) => String(value || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .trim();
+/**
+ * Remove acentos, converte para minúsculas e remove espaços extras de um texto.
+ * @param {string} texto - Valor a ser normalizado
+ * @returns {string} Texto normalizado
+ */
+function normalizarTexto(texto) {
+    return String(texto || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim();
+}
 
-const allowedCities = new Map([
+/**
+ * Escapa valores literais para uso seguro em filtros de consulta do PostgREST.
+ * @param {string} valor - Valor a ser entreaspado e escapado
+ * @returns {string} Valor formatado entre aspas duplas
+ */
+function formatarValorPostgrest(valor) {
+    return `"${String(valor).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+// Mapa de cidades atendidas normalizadas para o nome oficial aceito
+const cidadesAtendidas = new Map([
     ['maua', 'Mauá'],
     ['santo andre', 'Santo André'],
     ['sao caetano', 'São Caetano do Sul'],
@@ -69,109 +136,153 @@ const allowedCities = new Map([
     ['capuava', 'Capuava']
 ]);
 
-api.use((req, res, next) => {
-    if (urlSupabase && chavePublicaSupabase) return next();
-    res.status(503).json({
+/**
+ * Valida se a URL e a chave pública do Supabase estão presentes antes de atender rotas da API.
+ */
+function verificarConfiguracaoSupabase(requisicao, resposta, proximo) {
+    if (urlBaseSupabase && chavePublicaSupabase) {
+        return proximo();
+    }
+
+    return resposta.status(503).json({
         erro: 'Configure URL_SUPABASE e CHAVE_PUBLICA_SUPABASE no ambiente da API.'
     });
-});
-
-api.get('/health', async (req, res) => {
-    try {
-        await supabaseRequest('servicos?select=id_servico&limit=1');
-        res.json({ ok: true, banco: schema, api: 'supabase' });
-    } catch (error) {
-        console.error('Falha no teste de conexão com o Supabase:', error);
-        res.status(500).json({ ok: false, erro: 'Não foi possível conectar à Data API do Supabase.' });
-    }
-});
-
-api.get('/servicos', async (req, res) => {
-    try {
-        const services = await supabaseRequest(
-            'servicos?select=id_servico,nome_servico,preco,duracao_estimada,id_funcionario&order=nome_servico.asc'
-        );
-        res.json(services);
-    } catch (error) {
-        console.error('Erro ao carregar serviços do Supabase:', error);
-        res.status(500).json({ erro: 'Não foi possível carregar o catálogo de serviços.' });
-    }
-});
-
-api.get('/horarios', async (req, res) => {
-    const serviceId = Number(req.query.id_servico);
-    const date = String(req.query.data || '');
-    const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
-    const validDate = dateParts && new Date(Date.UTC(
-        Number(dateParts[1]),
-        Number(dateParts[2]) - 1,
-        Number(dateParts[3])
-    )).toISOString().slice(0, 10) === date;
-
-    if (!Number.isSafeInteger(serviceId) || serviceId <= 0 || !validDate) {
-        return res.status(400).json({ erro: 'Informe um serviço e uma data válidos.' });
-    }
-
-    const nextDate = new Date(`${date}T00:00:00Z`);
-    nextDate.setUTCDate(nextDate.getUTCDate() + 1);
-    const filters = new URLSearchParams({
-        select: 'data_agenda,servicos!inner(duracao_estimada)',
-        id_servico: `eq.${serviceId}`,
-        and: `(data_agenda.gte.${date}T00:00:00,data_agenda.lt.${nextDate.toISOString().slice(0, 10)}T00:00:00)`
-    });
-
-    try {
-        const reservations = await supabaseRequest(`agenda_cliente?${filters.toString()}`);
-        const result = reservations.map((reservation) => {
-            const time = /[T ](\d{2}:\d{2})/.exec(reservation.data_agenda);
-            const duration = reservation.servicos && reservation.servicos.duracao_estimada;
-            const [hours = 0, minutes = 0, seconds = 0] = String(duration || '').split(':').map(Number);
-            return {
-                hora: time ? time[1] : '',
-                duracao_segundos: hours * 3600 + minutes * 60 + seconds
-            };
-        });
-        res.json(result);
-    } catch (error) {
-        console.error('Erro ao consultar horários reservados:', error);
-        res.status(500).json({ erro: 'Não foi possível consultar os horários disponíveis.' });
-    }
-});
-
-function quotePostgrestValue(value) {
-    return `"${String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
-api.get('/detalhe_agendamento', async (req, res) => {
-    const searchTerm = String(
-        req.query.busca || req.query.Nome || req.query.nome || req.query.email || req.query.Email || ''
-    ).trim();
-    if (!searchTerm) return res.status(400).json({ erro: 'Informe o nome ou e-mail do cliente.' });
+/**
+ * Verifica a saúde da API e testa uma consulta simples na tabela de serviços.
+ */
+async function verificarSaude(requisicao, resposta) {
+    try {
+        await requisitarSupabase('servicos?select=id_servico&limit=1');
+        resposta.json({ ok: true, banco: esquemaBanco, api: 'supabase' });
+    } catch (erro) {
+        console.error('Falha no teste de conexão com o Supabase:', erro);
+        resposta.status(500).json({
+            ok: false,
+            erro: 'Não foi possível conectar à Data API do Supabase.'
+        });
+    }
+}
 
-    const clientFilters = new URLSearchParams({
-        select: 'idclientes',
-        or: `(cliente_nome.ilike.${quotePostgrestValue(`*${searchTerm}*`)},email.eq.${quotePostgrestValue(searchTerm)})`
+/**
+ * Retorna a lista de serviços cadastrados ordenada por nome.
+ */
+async function listarServicos(requisicao, resposta) {
+    try {
+        const servicos = await requisitarSupabase(
+            'servicos?select=id_servico,nome_servico,preco,duracao_estimada,id_funcionario&order=nome_servico.asc'
+        );
+        resposta.json(servicos);
+    } catch (erro) {
+        console.error('Erro ao carregar serviços do Supabase:', erro);
+        resposta.status(500).json({ erro: 'Não foi possível carregar o catálogo de serviços.' });
+    }
+}
+
+/**
+ * Consulta os agendamentos de um serviço em uma data (AAAA-MM-DD) e retorna hora e duração.
+ */
+async function consultarHorariosOcupados(requisicao, resposta) {
+    const idServico = Number(requisicao.query.id_servico);
+    const dataStr = String(requisicao.query.data || '');
+    const partesData = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dataStr);
+
+    const dataValida =
+        partesData &&
+        new Date(Date.UTC(Number(partesData[1]), Number(partesData[2]) - 1, Number(partesData[3])))
+            .toISOString()
+            .slice(0, 10) === dataStr;
+
+    if (!Number.isSafeInteger(idServico) || idServico <= 0 || !dataValida) {
+        return resposta.status(400).json({ erro: 'Informe um serviço e uma data válidos.' });
+    }
+
+    const proximoDia = new Date(`${dataStr}T00:00:00Z`);
+    proximoDia.setUTCDate(proximoDia.getUTCDate() + 1);
+    const proximoDiaStr = proximoDia.toISOString().slice(0, 10);
+
+    const filtros = new URLSearchParams({
+        select: 'data_agenda,servicos!inner(duracao_estimada)',
+        id_servico: `eq.${idServico}`,
+        and: `(data_agenda.gte.${dataStr}T00:00:00,data_agenda.lt.${proximoDiaStr}T00:00:00)`
     });
 
     try {
-        const clients = await supabaseRequest(`tbl_clientes?${clientFilters.toString()}`);
-        if (!clients.length) return res.json([]);
+        const reservas = await requisitarSupabase(`agenda_cliente?${filtros.toString()}`);
+        const horarios = reservas.map((reserva) => {
+            const correspondenciaHora = /[T ](\d{2}:\d{2})/.exec(reserva.data_agenda);
+            const duracaoTexto = reserva.servicos && reserva.servicos.duracao_estimada;
+            const [horas = 0, minutos = 0, segundos = 0] = String(duracaoTexto || '')
+                .split(':')
+                .map(Number);
 
-        const ids = clients.map((client) => client.idclientes).filter(Number.isSafeInteger);
-        if (!ids.length) return res.json([]);
-        const reservationFilters = new URLSearchParams({
-            select: '*',
-            Cod: `in.(${ids.join(',')})`
+            return {
+                hora: correspondenciaHora ? correspondenciaHora[1] : '',
+                duracao_segundos: horas * 3600 + minutos * 60 + segundos
+            };
         });
-        const reservations = await supabaseRequest(`detalhe_agendamento?${reservationFilters.toString()}`);
-        res.json(reservations);
-    } catch (error) {
-        console.error('Erro ao consultar reservas:', error);
-        res.status(500).json({ erro: 'Não foi possível consultar as reservas.' });
-    }
-});
 
-api.post('/tbl_clientes', async (req, res) => {
+        resposta.json(horarios);
+    } catch (erro) {
+        console.error('Erro ao consultar horários reservados:', erro);
+        resposta.status(500).json({ erro: 'Não foi possível consultar os horários disponíveis.' });
+    }
+}
+
+/**
+ * Busca reservas na view detalhe_agendamento a partir do nome ou e-mail do cliente.
+ */
+async function buscarDetalhesAgendamento(requisicao, resposta) {
+    const termoBusca = String(
+        requisicao.query.busca ||
+            requisicao.query.Nome ||
+            requisicao.query.nome ||
+            requisicao.query.email ||
+            requisicao.query.Email ||
+            ''
+    ).trim();
+
+    if (!termoBusca) {
+        return resposta.status(400).json({ erro: 'Informe o nome ou e-mail do cliente.' });
+    }
+
+    const filtrosCliente = new URLSearchParams({
+        select: 'idclientes',
+        or: `(cliente_nome.ilike.${formatarValorPostgrest(`*${termoBusca}*`)},email.eq.${formatarValorPostgrest(termoBusca)})`
+    });
+
+    try {
+        const clientes = await requisitarSupabase(`tbl_clientes?${filtrosCliente.toString()}`);
+        if (!clientes.length) {
+            return resposta.json([]);
+        }
+
+        const idsClientes = clientes
+            .map((cliente) => cliente.idclientes)
+            .filter(Number.isSafeInteger);
+
+        if (!idsClientes.length) {
+            return resposta.json([]);
+        }
+
+        const filtrosReserva = new URLSearchParams({
+            select: '*',
+            Cod: `in.(${idsClientes.join(',')})`
+        });
+
+        const reservas = await requisitarSupabase(`detalhe_agendamento?${filtrosReserva.toString()}`);
+        resposta.json(reservas);
+    } catch (erro) {
+        console.error('Erro ao consultar reservas:', erro);
+        resposta.status(500).json({ erro: 'Não foi possível consultar as reservas.' });
+    }
+}
+
+/**
+ * Valida os dados do cliente e do agendamento e executa a função RPC criar_agendamento no Supabase.
+ */
+async function registrarClienteEAgendamento(requisicao, resposta) {
     const {
         cliente_nome,
         telefone,
@@ -182,27 +293,32 @@ api.post('/tbl_clientes', async (req, res) => {
         cep,
         id_servico,
         data_agenda
-    } = req.body || {};
-    const canonicalCity = allowedCities.get(normalize(cidade));
-    const serviceId = Number(id_servico);
-    const appointmentDate = String(data_agenda || '').trim().replace('T', ' ');
-    const validDateTime = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(appointmentDate);
-    const requiredFields = [cliente_nome, telefone, email, endereco, cpf, cep];
+    } = requisicao.body || {};
+
+    const cidadeOficial = cidadesAtendidas.get(normalizarTexto(cidade));
+    const idServico = Number(id_servico);
+    const dataAgendamentoTexto = String(data_agenda || '').trim().replace('T', ' ');
+    const dataHoraValida = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(dataAgendamentoTexto);
+    const camposObrigatorios = [cliente_nome, telefone, email, endereco, cpf, cep];
 
     if (
-        requiredFields.some((value) => !String(value || '').trim()) ||
-        !canonicalCity || !Number.isSafeInteger(serviceId) || serviceId <= 0 ||
-        !validDateTime
+        camposObrigatorios.some((valor) => !String(valor || '').trim()) ||
+        !cidadeOficial ||
+        !Number.isSafeInteger(idServico) ||
+        idServico <= 0 ||
+        !dataHoraValida
     ) {
-        return res.status(400).json({
+        return resposta.status(400).json({
             status: 'erro',
             erro: 'Preencha os dados corretamente e informe uma cidade atendida.'
         });
     }
 
-    const normalizedDate = appointmentDate.length === 16 ? `${appointmentDate}:00` : appointmentDate;
+    const dataAgendamentoFormatada =
+        dataAgendamentoTexto.length === 16 ? `${dataAgendamentoTexto}:00` : dataAgendamentoTexto;
+
     try {
-        const result = await supabaseRequest('rpc/criar_agendamento', {
+        const resultado = await requisitarSupabase('rpc/criar_agendamento', {
             method: 'POST',
             body: {
                 p_cliente_nome: String(cliente_nome).trim(),
@@ -210,42 +326,63 @@ api.post('/tbl_clientes', async (req, res) => {
                 p_email: String(email).trim(),
                 p_endereco: String(endereco).trim(),
                 p_cpf: String(cpf).trim(),
-                p_cidade: canonicalCity,
+                p_cidade: cidadeOficial,
                 p_cep: String(cep).trim(),
-                p_id_servico: serviceId,
-                p_data_agenda: normalizedDate
+                p_id_servico: idServico,
+                p_data_agenda: dataAgendamentoFormatada
             }
         });
-        res.status(201).json(result);
-    } catch (error) {
-        console.error('Erro ao criar agendamento no Supabase:', error);
-        if (error.code === '23P01') {
-            return res.status(409).json({
+
+        resposta.status(201).json(resultado);
+    } catch (erro) {
+        console.error('Erro ao criar agendamento no Supabase:', erro);
+
+        if (erro.code === '23P01') {
+            return resposta.status(409).json({
                 status: 'erro',
                 erro: 'Este horário acabou de ser reservado. Escolha outro horário.'
             });
         }
-        if (error.code === 'P0002') {
-            return res.status(400).json({ status: 'erro', erro: 'O serviço selecionado não está disponível.' });
+
+        if (erro.code === 'P0002') {
+            return resposta.status(400).json({
+                status: 'erro',
+                erro: 'O serviço selecionado não está disponível.'
+            });
         }
-        if (error.code === 'PGRST202') {
-            return res.status(503).json({
+
+        if (erro.code === 'PGRST202') {
+            return resposta.status(503).json({
                 status: 'erro',
                 erro: 'A função de agendamento não foi encontrada no Supabase. Execute supabase/setup.sql no SQL Editor.'
             });
         }
-        res.status(500).json({ status: 'erro', erro: 'Não foi possível concluir o agendamento.' });
+
+        resposta.status(500).json({
+            status: 'erro',
+            erro: 'Não foi possível concluir o agendamento.'
+        });
     }
-});
+}
 
-app.use('/api', api);
-app.use('/', api);
+// Registro das rotas da API
+rotasApi.use(verificarConfiguracaoSupabase);
+rotasApi.get('/health', verificarSaude);
+rotasApi.get('/servicos', listarServicos);
+rotasApi.get('/horarios', consultarHorariosOcupados);
+rotasApi.get('/detalhe_agendamento', buscarDetalhesAgendamento);
+rotasApi.post('/tbl_clientes', registrarClienteEAgendamento);
 
-const port = Number(process.env.PORT) || 3000;
-if (process.env.NODE_ENV !== 'production') {
-    app.listen(port, () => {
-        console.log(`Servidor rodando na porta ${port}`);
+// Monta o roteador em /api e na raiz para compatibilidade local e Vercel
+aplicativo.use('/api', rotasApi);
+aplicativo.use('/', rotasApi);
+
+// Inicia o servidor HTTP se não estiver rodando em ambiente serverless da Vercel
+const porta = Number(process.env.PORT || process.env.PORTA) || 3000;
+if (!process.env.VERCEL) {
+    aplicativo.listen(porta, () => {
+        console.log(`Servidor rodando na porta ${porta}`);
     });
 }
 
-module.exports = app;
+module.exports = aplicativo;

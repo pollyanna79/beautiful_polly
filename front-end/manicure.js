@@ -154,11 +154,11 @@ function inicializarPagina() {
             const cartao = document.createElement('article');
             cartao.className = 'resultado-reserva';
             const camposDaReserva = [
-                ['Cliente', reserva.Nome],
-                ['Serviço', reserva.Servico],
-                ['Data/Hora', reserva.Data_servico ? new Date(reserva.Data_servico).toLocaleString('pt-BR') : ''],
-                ['Profissional', reserva.Profissional]
-            ];
+               ['Cliente', reserva.Nome],
+    ['Serviço', reserva.Servico],
+    ['Data/Hora', reserva.Data ? new Date(reserva.Data).toLocaleString('pt-BR') : ''],
+    ['Profissional', reserva.Profissional]
+];
 
             for (const [rotulo, valor] of camposDaReserva) {
                 if (valor === undefined || valor === null || valor === '') continue;
