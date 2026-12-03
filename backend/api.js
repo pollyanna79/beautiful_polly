@@ -45,9 +45,10 @@ class ErroSupabase extends Error {
  * Monta os cabeçalhos HTTP necessários para acessar tabelas, views ou funções RPC no Supabase.
  * @param {string} metodoHttp - Método HTTP (GET, POST, etc.)
  * @param {boolean} temCorpo - Indica se a requisição envia corpo JSON
+ * @param {Object} opcoes - Configura paginação e contagem exata quando informadas
  * @returns {Object} Cabeçalhos HTTP configurados
  */
-function montarCabecalhosSupabase(metodoHttp, temCorpo) {
+function montarCabecalhosSupabase(metodoHttp, temCorpo, opcoes = {}) {
     const cabecalhos = {
         apikey: chavePublicaSupabase,
         Authorization: `Bearer ${chavePublicaSupabase}`,
@@ -64,6 +65,11 @@ function montarCabecalhosSupabase(metodoHttp, temCorpo) {
         cabecalhos['Content-Type'] = 'application/json';
     }
 
+    if (opcoes.range) {
+        cabecalhos.Range = `${opcoes.range.inicio}-${opcoes.range.fim}`;
+        cabecalhos.Prefer = 'count=exact';
+    }
+
     return cabecalhos;
 }
 
@@ -77,7 +83,7 @@ async function requisitarSupabase(recurso, opcoes = {}) {
     const metodoHttp = opcoes.method || 'GET';
     const temCorpo = opcoes.body !== undefined;
     const recursoLimpo = String(recurso).replace(/^\/+/, '');
-    const cabecalhos = montarCabecalhosSupabase(metodoHttp, temCorpo);
+    const cabecalhos = montarCabecalhosSupabase(metodoHttp, temCorpo, opcoes);
 
     const resposta = await fetch(`${urlBaseSupabase}/rest/v1/${recursoLimpo}`, {
         method: metodoHttp,
@@ -99,6 +105,13 @@ async function requisitarSupabase(recurso, opcoes = {}) {
             dados && dados.code,
             dados && dados.message ? dados.message : 'A Data API do Supabase retornou um erro.'
         );
+    }
+
+    if (opcoes.incluirFaixa) {
+        return {
+            dados,
+            faixa: resposta.headers.get('content-range')
+        };
     }
 
     return dados;
@@ -248,8 +261,8 @@ async function buscarDetalhesAgendamento(requisicao, resposta) {
     }
 
     const filtrosCliente = new URLSearchParams({
-        select: 'idclientes',
-        or: `(cliente_nome.ilike.${formatarValorPostgrest(`*${termoBusca}*`)},email.eq.${formatarValorPostgrest(termoBusca)})`
+        select: 'idclientes,cliente_nome,email',
+        or: `(cliente_nome.ilike.${formatarValorPostgrest(`*${termoBusca}*`)},email.ilike.${formatarValorPostgrest(`*${termoBusca}*`)})`
     });
 
     try {
@@ -258,20 +271,65 @@ async function buscarDetalhesAgendamento(requisicao, resposta) {
             return resposta.json([]);
         }
 
-        const idsClientes = clientes
-            .map((cliente) => cliente.idclientes)
-            .filter(Number.isSafeInteger);
+        const idsClientes = Array.from(new Set(
+            clientes
+                .map((cliente) => Number(cliente.idclientes))
+                .filter((idCliente) => Number.isSafeInteger(idCliente) && idCliente > 0)
+        ));
 
         if (!idsClientes.length) {
             return resposta.json([]);
         }
 
+        const clientesPorId = new Map(
+            clientes.map((cliente) => [Number(cliente.idclientes), cliente])
+        );
         const filtrosReserva = new URLSearchParams({
             select: '*',
             Cod: `in.(${idsClientes.join(',')})`
         });
 
-        const reservas = await requisitarSupabase(`detalhe_agendamento?${filtrosReserva.toString()}`);
+        const reservas = [];
+        const quantidadePorPagina = 100;
+        let inicio = 0;
+        let totalDeReservas = null;
+
+        while (totalDeReservas === null || inicio < totalDeReservas) {
+            const pagina = await requisitarSupabase(
+                `detalhe_agendamento?${filtrosReserva.toString()}&order=Data.asc`,
+                {
+                    range: { inicio, fim: inicio + quantidadePorPagina - 1 },
+                    incluirFaixa: true
+                }
+            );
+            if (!Array.isArray(pagina.dados)) {
+                throw new Error('A consulta de reservas retornou um formato inválido.');
+            }
+            reservas.push(...pagina.dados.map((reserva) => {
+                const cliente = clientesPorId.get(Number(reserva.Cod));
+                return {
+                    ...reserva,
+                    Nome: reserva.Nome || (cliente && cliente.cliente_nome),
+                    Email: reserva.Email || (cliente && cliente.email)
+                };
+            }));
+
+            const faixa = /^(\d+)-(\d+)\/(\d+|\*)$/.exec(pagina.faixa || '');
+            if (!pagina.dados.length) break;
+
+            if (faixa && faixa[3] !== '*') {
+                totalDeReservas = Number(faixa[3]);
+                const proximoInicio = Number(faixa[2]) + 1;
+                if (proximoInicio <= inicio) {
+                    throw new Error('A paginação das reservas não avançou corretamente.');
+                }
+                inicio = proximoInicio;
+            } else {
+                if (pagina.dados.length < quantidadePorPagina) break;
+                inicio += pagina.dados.length;
+            }
+        }
+
         resposta.json(reservas);
     } catch (erro) {
         console.error('Erro ao consultar reservas:', erro);

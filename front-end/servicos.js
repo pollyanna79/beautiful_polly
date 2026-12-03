@@ -3,6 +3,7 @@ window.controleDeServicos = (() => {
     const gruposDeServicos = {
         manicure: {
             idSeletor: 'servico-unha',
+            idCarrossel: 'carrossel-unhas',
             servicos: [
                 { rotulo: 'Unha decorada', apelidos: ['unha decorada'] },
                 { rotulo: 'Pé e mão simples', apelidos: ['pe e mao simples', 'pe e mao'] },
@@ -15,6 +16,7 @@ window.controleDeServicos = (() => {
         },
         sobrancelha: {
             idSeletor: 'servico-sobrancelha',
+            idCarrossel: 'carrossel-sobrancelhas',
             servicos: [
                 { rotulo: 'Design de sobrancelha', apelidos: ['design de sobrancelha', 'design sobrancelha'] },
                 { rotulo: 'Henna', apelidos: ['henna'] },
@@ -24,6 +26,7 @@ window.controleDeServicos = (() => {
         },
         maquiagem: {
             idSeletor: 'servico-maquiagem',
+            idCarrossel: 'carrossel-maquiagem',
             variantes: [
                 { rotulo: 'Maquiagem social' },
                 { rotulo: 'Maquiagem para noiva' },
@@ -32,6 +35,7 @@ window.controleDeServicos = (() => {
         },
         cabelos: {
             idSeletor: 'servico-cabelos',
+            idCarrossel: 'carrossel-cabelos',
             servicos: [
                 { rotulo: 'Penteado', apelidos: ['penteado', 'penteados'] },
                 { rotulo: 'Corte', apelidos: ['cabelo'] },
@@ -162,13 +166,10 @@ window.controleDeServicos = (() => {
     }
 
     /**
-     * Atualiza a posição do carrossel, adapta a quantidade de imagens visíveis e controla as setas.
+     * Atualiza a posição do carrossel e controla as setas para uma imagem por vez.
      */
-    function atualizarCarrossel(trilha, imagens, botaoAnterior, botaoProximo, quantidadeDeImagensDesktop, estado) {
-        const quantidadeVisivel = window.matchMedia('(max-width: 560px)').matches
-            ? 1
-            : window.matchMedia('(max-width: 1000px)').matches ? 2 : quantidadeDeImagensDesktop;
-        const indiceMaximo = Math.max(imagens.length - quantidadeVisivel, 0);
+    function atualizarCarrossel(trilha, imagens, botaoAnterior, botaoProximo, estado) {
+        const indiceMaximo = Math.max(imagens.length - 1, 0);
         estado.indice = (estado.indice + indiceMaximo + 1) % (indiceMaximo + 1);
         const espaco = parseFloat(getComputedStyle(trilha).columnGap) || 0;
         const larguraDoPasso = imagens[0].getBoundingClientRect().width + espaco;
@@ -181,12 +182,11 @@ window.controleDeServicos = (() => {
     /**
      * Configura os controles de um carrossel individual e mantém sua posição correta ao redimensionar.
      */
-    function configurarCarrossel(carrossel) {
+    function configurarCarrossel(carrossel, seletorDeServico) {
         const trilha = carrossel.querySelector('.trilha-carrossel');
         const imagens = Array.from(carrossel.querySelectorAll('.item-carrossel'));
         const botaoAnterior = carrossel.querySelector('.anterior');
         const botaoProximo = carrossel.querySelector('.proximo');
-        const quantidadeDeImagensDesktop = Number(carrossel.dataset.quantidadeTelaAmpla) || 1;
         const estado = { indice: 0 };
 
         if (!trilha || !imagens.length || !botaoAnterior || !botaoProximo) return;
@@ -200,7 +200,6 @@ window.controleDeServicos = (() => {
                 imagens,
                 botaoAnterior,
                 botaoProximo,
-                quantidadeDeImagensDesktop,
                 estado
             );
         }
@@ -221,8 +220,34 @@ window.controleDeServicos = (() => {
             mostrarCarrosselAtualizado();
         }
 
+        /**
+         * Destaca e posiciona a imagem correspondente ao serviço selecionado.
+         */
+        function mostrarImagemDoServicoSelecionado() {
+            const opcaoSelecionada = seletorDeServico.options[seletorDeServico.selectedIndex];
+            const nomeServico = normalizarTexto(opcaoSelecionada ? opcaoSelecionada.textContent : '');
+            const indiceSelecionado = imagens.findIndex((imagem) =>
+                String(imagem.dataset.servico || '')
+                    .split('|')
+                    .some((servico) => nomeServico.startsWith(normalizarTexto(servico)))
+            );
+
+            for (const [indice, imagem] of imagens.entries()) {
+                imagem.classList.toggle('selecionado', indice === indiceSelecionado);
+            }
+
+            if (indiceSelecionado >= 0) {
+                estado.indice = Math.min(indiceSelecionado, Math.max(imagens.length - 1, 0));
+            } else {
+                estado.indice = 0;
+            }
+
+            mostrarCarrosselAtualizado();
+        }
+
         botaoAnterior.addEventListener('click', mostrarImagemAnterior);
         botaoProximo.addEventListener('click', mostrarProximaImagem);
+        seletorDeServico.addEventListener('change', mostrarImagemDoServicoSelecionado);
         window.addEventListener('resize', mostrarCarrosselAtualizado);
         mostrarCarrosselAtualizado();
     }
@@ -231,8 +256,10 @@ window.controleDeServicos = (() => {
      * Inicializa todos os carrosséis de serviços encontrados na página.
      */
     function inicializarCarrosseis() {
-        for (const carrossel of document.querySelectorAll('.area-carrossel')) {
-            configurarCarrossel(carrossel);
+        for (const configuracao of Object.values(gruposDeServicos)) {
+            const carrossel = document.getElementById(configuracao.idCarrossel);
+            const seletorDeServico = document.getElementById(configuracao.idSeletor);
+            if (carrossel && seletorDeServico) configurarCarrossel(carrossel, seletorDeServico);
         }
     }
 
